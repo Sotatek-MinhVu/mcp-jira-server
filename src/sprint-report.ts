@@ -13,7 +13,7 @@ const missingSecrets = [
 ].filter(([, value]) => !value).map(([name]) => name);
 
 if (missingSecrets.length > 0) {
-  throw new Error(`Missing GitHub Actions secret(s): ${missingSecrets.join(', ')}. Add them as repository secrets, or configure the workflow environment that contains them.`);
+  throw new Error(`Missing required environment variables: ${missingSecrets.join(', ')}.`);
 }
 
 const configuredBaseUrl = baseUrl!;
@@ -41,57 +41,82 @@ function rankedLines(counts: Map<string, number>): string {
     .join('\n') || '• None';
 }
 
-function statusLines(issues: JiraIssue[]): string {
-  const counts = new Map<string, number>();
-  for (const issue of issues) {
-    increment(counts, issue.fields.status.name);
-  }
-  return rankedLines(counts);
-}
-
 function issueLines(issues: JiraIssue[]): string {
   return issues
     .map(issue => `• ${issue.key} — ${issue.fields.summary} (${assigneeName(issue)})`)
     .join('\n') || '• None';
 }
 
+function productionReleaseLines(issues: JiraIssue[], limit: number = 5): string {
+  const newestFirst = [...issues].sort(
+    (left, right) => Date.parse(right.fields.updated) - Date.parse(left.fields.updated),
+  );
+  const displayedIssues = newestFirst.slice(0, limit);
+  const remainingCount = newestFirst.length - displayedIssues.length;
+  const remainingLine = remainingCount > 0 ? `\n• +${remainingCount} other tickets` : '';
+  return issueLines(displayedIssues) + remainingLine;
+}
+
+function isDone(issue: JiraIssue): boolean {
+  return issue.fields.status.name.toLowerCase().startsWith('done');
+}
+
+function isCanceled(issue: JiraIssue): boolean {
+  return issue.fields.status.name.toLowerCase() === 'canceled';
+}
+
 async function main(): Promise<void> {
   const jql = `project = ${projectKey} AND sprint in openSprints() ORDER BY key ASC`;
   const issues = await jira.searchAllIssues(jql);
   const bugs = issues.filter(issue => issue.fields.issuetype.name.toLowerCase() === 'bug');
-  const completed = issues.filter(issue => issue.fields.status.name.toLowerCase().startsWith('done'));
+  const completed = issues.filter(isDone);
   const deployedToProduction = issues.filter(
     issue => issue.fields.status.name.toLowerCase() === 'done on production',
   );
+  const activeIssues = issues.filter(issue => !isDone(issue) && !isCanceled(issue));
+  const openBugs = bugs.filter(issue => !isDone(issue) && !isCanceled(issue));
+  const pendingIssues = activeIssues.filter(
+    issue => issue.fields.status.name.toLowerCase() === 'pending',
+  );
 
-  const bugsByAssignee = new Map<string, number>();
-  const completedByAssignee = new Map<string, number>();
-  for (const issue of bugs) {
-    increment(bugsByAssignee, assigneeName(issue));
+  const openBugsByAssignee = new Map<string, number>();
+  const productionByAssignee = new Map<string, number>();
+  const activeWorkloadByAssignee = new Map<string, number>();
+  for (const issue of openBugs) {
+    increment(openBugsByAssignee, assigneeName(issue));
   }
-  for (const issue of completed) {
-    increment(completedByAssignee, assigneeName(issue));
+  for (const issue of deployedToProduction) {
+    increment(productionByAssignee, assigneeName(issue));
+  }
+  for (const issue of activeIssues) {
+    increment(activeWorkloadByAssignee, assigneeName(issue));
   }
 
   const report = [
-    `Jira sprint report: ${projectKey}`,
+    `*📊 Jira Sprint Report — ${projectKey}*`,
     `Scope: ${issues.length} issues in open sprints`,
     '',
-    `Bugs: ${bugs.length}`,
-    `Completed: ${completed.length}`,
-    `Deployed to production: ${deployedToProduction.length}`,
+    '*📌 Summary*',
+    `• Completed: ${completed.length}`,
+    `• Deployed to production: ${deployedToProduction.length}`,
+    `• Open bugs: ${openBugs.length}`,
+    `• Pending/blocked: ${pendingIssues.length}`,
     '',
-    'Bugs by assignee:',
-    rankedLines(bugsByAssignee),
+    '*🚀 Production releases*',
+    productionReleaseLines(deployedToProduction),
     '',
-    'Completed tickets by assignee:',
-    rankedLines(completedByAssignee),
+    '*✅ Tickets deployed to production by assignee*',
+    rankedLines(productionByAssignee),
     '',
-    'Tickets deployed to production:',
-    issueLines(deployedToProduction),
+    '*📦 Active workload by assignee*',
+    rankedLines(activeWorkloadByAssignee),
     '',
-    'Status breakdown:',
-    statusLines(issues),
+    '*⚠️ Needs attention*',
+    `• ${pendingIssues.length} tickets are Pending — review blockers and owners.`,
+    `• ${openBugs.length} open bugs remain in the sprint.`,
+    '',
+    '*🐛 Open bugs by assignee*',
+    rankedLines(openBugsByAssignee),
   ].join('\n');
 
   const response = await fetch(configuredWebhookUrl, {

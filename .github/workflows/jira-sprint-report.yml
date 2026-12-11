@@ -2,26 +2,73 @@ name: Jira Sprint Report
 
 on:
   schedule:
-    - cron: '0 10 * * 5'
+    # 08:00 UTC = 15:00 Asia/Saigon, every Friday. Off weeks are skipped by the
+    # week-parity step below, so the effective cadence is bi-weekly.
+    - cron: '0 8 * * 5'
   workflow_dispatch:
+
+concurrency:
+  group: jira-sprint-report
+  cancel-in-progress: false
 
 jobs:
   report:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # Kept so environment-scoped secrets (if any) resolve as well; repository
+    # secrets are available to this job either way.
     environment: JIRA_BASE_URL
     steps:
-      - uses: actions/checkout@v4
+      - name: Skip off weeks (bi-weekly, anchored 2026-11-13)
+        id: week
+        if: github.event_name == 'schedule'
+        run: |
+          set -euo pipefail
+          now=$(date -u +%s)
+          anchor=$(date -u -d '2026-11-13T00:00:00Z' +%s)
+          weeks=$(( (now - anchor) / 604800 ))
+          if (( weeks % 2 == 0 )); then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "Off week — no report sent."
+          fi
 
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+        if: github.event_name != 'schedule' || steps.week.outputs.run == 'true'
+
+      - uses: actions/setup-node@v5
+        if: github.event_name != 'schedule' || steps.week.outputs.run == 'true'
         with:
-          node-version: 20
+          node-version: 22
           cache: npm
 
-      - run: npm ci
-      - run: npm run sprint-report
+      - name: Preflight secret check
+        if: github.event_name != 'schedule' || steps.week.outputs.run == 'true'
+        env:
+          JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
+          JIRA_PAT: ${{ secrets.JIRA_PAT }}
+          GOOGLE_CHAT_WEBHOOK: ${{ secrets.GOOGLE_CHAT_FRIDAY_WEBHOOK || secrets.GOOGLE_CHAT_WEBHOOK }}
+        run: |
+          set -euo pipefail
+          missing=""
+          [ -n "${JIRA_BASE_URL:-}" ] || missing="$missing JIRA_BASE_URL"
+          [ -n "${JIRA_PAT:-}" ] || missing="$missing JIRA_PAT"
+          [ -n "${GOOGLE_CHAT_WEBHOOK:-}" ] || missing="$missing GOOGLE_CHAT_WEBHOOK/GOOGLE_CHAT_FRIDAY_WEBHOOK"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing required secrets:$missing"
+            exit 1
+          fi
+
+      - name: Post sprint report to Google Chat
+        if: github.event_name != 'schedule' || steps.week.outputs.run == 'true'
         env:
           JIRA_BASE_URL: ${{ secrets.JIRA_BASE_URL }}
           JIRA_PAT: ${{ secrets.JIRA_PAT }}
           JIRA_USER_AGENT: ${{ secrets.JIRA_USER_AGENT }}
-          GOOGLE_CHAT_WEBHOOK: ${{ secrets.GOOGLE_CHAT_WEBHOOK }}
+          GOOGLE_CHAT_WEBHOOK: ${{ secrets.GOOGLE_CHAT_FRIDAY_WEBHOOK || secrets.GOOGLE_CHAT_WEBHOOK }}
           JIRA_PROJECT_KEY: SAYDI
+        run: |
+          set -euo pipefail
+          npm ci
+          npm run sprint-report
